@@ -10,6 +10,7 @@ import sys
 from typing import Any, Sequence
 
 from .pipeline import CurlingSheetOrchestrator, DEFAULT_SAMPLE_DIR, DEFAULT_SEED_FILE
+from .degraded_receipt import ReceiptError
 from .rink_policy_vault import PolicySpecError
 from .rink_wal_store import PolicyTargetMissingError, PolicyVersionConflictError
 from .skip_ctx_prep import SkipCtxValidationError
@@ -51,6 +52,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     eval_p = sub.add_parser("eval", help="Run offline ranking & diversity evaluation suite.")
     eval_p.add_argument("--input", default=str(DEFAULT_SAMPLE_DIR / "curling_eval_bench.json"))
     eval_p.add_argument("--k", type=int, help="Override cutoff k.")
+
+    receipts_p = sub.add_parser(
+        "receipts",
+        help="Degraded-mode temporary receipts: demo, list, query, and recovery reconcile.",
+    )
+    receipts_sub = receipts_p.add_subparsers(dest="receipts_action", required=True)
+    receipts_sub.add_parser("demo", help="Issue a degraded receipt, publish tighter ice policy, reconcile.")
+    rec_list_p = receipts_sub.add_parser("list", help="List staged receipts.")
+    rec_list_p.add_argument("--status", help="Filter by receipt status.")
+    rec_get_p = receipts_sub.add_parser("get", help="Query one receipt and its destination by order id.")
+    rec_get_p.add_argument("--order-id", required=True)
+    rec_rec_p = receipts_sub.add_parser("reconcile", help="Reconcile pending receipts against active/new policy.")
+    rec_rec_p.add_argument("--order-id", help="Reconcile only this order number.")
+    rec_rec_p.add_argument("--policy-file", help="Optional new policy payload JSON (ice restrictions).")
 
     return parser
 
@@ -118,11 +133,32 @@ def dispatch_cli(argv: Sequence[str] | None = None) -> tuple[int, dict[str, Any]
                 bench["k"] = args.k
             return 0, orch.evaluate_benchmark(bench)
 
+        if args.command == "receipts":
+            if args.receipts_action == "demo":
+                return 0, orch.run_receipt_recovery_demo()
+            if args.receipts_action == "list":
+                return 0, {
+                    "count": len(orch.list_degraded_receipts(status=args.status)),
+                    "receipts": orch.list_degraded_receipts(status=args.status),
+                }
+            if args.receipts_action == "get":
+                receipt = orch.get_degraded_receipt(order_id=args.order_id)
+                if receipt is None:
+                    return 1, {"error": f"Receipt for order {args.order_id!r} not found", "error_type": "RECEIPT_NOT_FOUND"}
+                return 0, receipt
+            if args.receipts_action == "reconcile":
+                policy = _read_json_file(args.policy_file) if args.policy_file else None
+                return 0, orch.recover_degraded_receipts(
+                    policy=policy,
+                    order_id=args.order_id,
+                )
+
     except (
         SkipCtxValidationError,
         PolicySpecError,
         PolicyVersionConflictError,
         PolicyTargetMissingError,
+        ReceiptError,
         ValueError,
         OSError,
     ) as exc:

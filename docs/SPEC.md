@@ -35,3 +35,11 @@ $$\mu_n = \mu_{n-1} + \frac{x_n - \mu_{n-1}}{n}, \qquad M_{2,n} = M_{2,n-1} + (x
 ### 2.5 半开修冰窗拦截与离线评测原因码
 - 半开区间 `[a_start, a_end)` 与 `[b_start, b_end)` 相交当且仅当 `a_start < b_end and b_start < a_end`。
 - 离线评测状态码：`OK`、`EMPTY_RELEVANT_SET`（无相关标签，不计入均分分母）、`EMPTY_PREDICTIONS`（预测为空，记 0 分且不除零）、`ALL_NEGATIVE_BUCKET`（Top-k 零命中）。
+
+### 2.6 降级回执与恢复对账契约 (`degraded_receipt`)
+- **回执标识与幂等键**：每条临时回执含 `receipt_id`（`TRC-<hex16>`）、业务单号 `order_id`（即排单/预约号，暂存表 `UNIQUE`）、`status`、规范化 `slate`（按给出的 `position` 排序的冰道记录）、签发时刻 `issued_utc`、策略 `policy_version`/`config_hash` 与 `receipt_hash = SHA-256(canonical_json({receipt_id, order_id, slate, policy_version, config_hash, issued_utc}))`；另有只增审计事件表 `receipt_events`。
+- **生命周期状态码**：`TEMPORARY`（降级已签发、待恢复；`PENDING/STAGED/DEGRADED/ISSUED` 为同义输入）→ 认领后 `RECONCILING` → 终态 `CONVERTED`（原样转正或与既有正式单同序引用 `FORMAL_MATCH`）、`CONVERTED_ADJUSTED`（保序过滤后转正）、`SUPERSEDED`（同单号已存在**不同排序**的正式单，正式结果生效）、`REJECTED`（新冰况限制下幸存数 `< min_kept_slots`，默认 1，不写正式台账）。
+- **新策略冰况限制 `IceRestrictionPolicy`**：可选门限 `max_frost_index`、`max_humidity_pct`、`ice_temp_min_c`/`ice_temp_max_c`（闭区间数值比较）、`max_pebble_age_min`、`min_sheet_length_ft`、`blocked_sheet_ids`、`allowed_halls`、`min_kept_slots`；可来自策略快照对象、扁平策略字段或嵌套 `ice_restrictions`/`ice_limits`/`ice_constraints` 段。违限原因码依次为 `ICE_FROST_INDEX_EXCEEDED`、`ICE_HUMIDITY_PCT_EXCEEDED`、`ICE_TEMP_BELOW_MIN`、`ICE_TEMP_ABOVE_MAX`、`ICE_PEBBLE_AGE_EXCEEDED`、`ICE_SHEET_LENGTH_TOO_SHORT`、`ICE_SHEET_ID_BLOCKED`、`ICE_HALL_NOT_ALLOWED`。
+- **保序过滤不变量**：过滤后幸存冰道的相对次序与暂存排序严格一致；新 `position` 从 1 连续编号，原名次保留在 `staged_position`；被剔除记录携带 `staged_position` 与全部违限明细。
+- **并发与冲突**：恢复 worker 以 `UPDATE degraded_receipts SET status='RECONCILING' WHERE order_id=? AND status IN (CLAIMABLE)` 的 rowcount 做 CAS 认领，失败者等待终态后回读；对账先经 `FormalLedgerGateway.find_formal(order_id)` 检查主账。已存在正式单时绝不追加：排序签名（按序 `sheet_id` 元组）相同则 `FORMAL_MATCH` 引用其 `seq/entry_hash`；不同则 `SUPERSEDED`，`destination` 记录 `outcome="superseded_by_formal"`、`formal_seq`、`formal_entry_hash` 与正式 `slate`。
+- **持久化与重试**：暂存库为 SQLite WAL 文件（默认 `$CURLING_RECEIPT_DB` 或主库同目录 `receipt_staging.sqlite`），父路径被文件阻塞时退化为系统临时目录下按请求路径摘要命名的确定性库；新进程以同一路径打开即可按 `order_id`/`receipt_id` 查询回执与 `destination`。同一 `order_id` 的重复签发返回已存回执对象，`count_receipts()` 不增加、审计事件不重复。

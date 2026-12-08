@@ -8,10 +8,11 @@ import json
 import os
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .curl_div_mixer import CurlCandidateItem, QuotaPolicyError
 from .curling_rank_ledger import LedgerError
+from .degraded_receipt import ReceiptError
 from .pebble_welford_norm import FeatureNormalizerError
 from .pipeline import CurlingSheetOrchestrator
 from .rink_eval_suite import EvalSuiteError
@@ -36,6 +37,11 @@ ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "GET", "path": "/api/v1/ledger/entries", "summary": "Read hash-chained ledger entries and integrity"},
     {"method": "POST", "path": "/api/v1/ledger/export", "summary": "Atomically fsync & export ledger JSON"},
     {"method": "POST", "path": "/api/v1/eval/metrics", "summary": "Run offline NDCG/MRR/Recall/ILD evaluation"},
+    {"method": "POST", "path": "/api/v1/receipts/issue", "summary": "Issue a durable degraded-mode recommendation receipt"},
+    {"method": "GET", "path": "/api/v1/receipts", "summary": "List staged receipts (optional ?status=)"},
+    {"method": "GET", "path": "/api/v1/receipts/<order_id>", "summary": "Query a temporary receipt and its reconciliation destination"},
+    {"method": "POST", "path": "/api/v1/receipts/reconcile", "summary": "Reconcile pending receipts against active/new policy"},
+    {"method": "POST", "path": "/api/v1/receipts/<order_id>/reconcile", "summary": "Reconcile one order's temporary receipt"},
 ]
 
 
@@ -108,6 +114,46 @@ class RinkHttpHandler(BaseHTTPRequestHandler):
                     "entries": entries,
                 },
             )
+            return
+
+        if path == "/api/v1/receipts":
+            query = parse_qs(parsed.query)
+            status = (query.get("status") or [None])[0]
+            receipts = orch.list_degraded_receipts(status=status)
+            self._send_json(
+                HTTPStatus.OK,
+                {"count": len(receipts), "receipts": receipts},
+            )
+            return
+
+        if path.startswith("/api/v1/receipts/"):
+            remainder = unquote(path[len("/api/v1/receipts/"):]).strip("/")
+            if remainder == "detail":
+                query = parse_qs(parsed.query)
+                order_id = (query.get("order_id") or query.get("order_no") or [None])[0]
+                receipt_id = (query.get("receipt_id") or [None])[0]
+                receipt = orch.get_degraded_receipt(order_id=order_id, receipt_id=receipt_id)
+                if receipt is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Receipt not found", "code": "RECEIPT_NOT_FOUND"})
+                    return
+                self._send_json(HTTPStatus.OK, receipt)
+                return
+
+            parts = remainder.split("/")
+            order_id = parts[0]
+            if len(parts) >= 2 and parts[1] == "destination":
+                destination = orch.get_degraded_receipt_destination(order_id)
+                if destination is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Receipt not found", "code": "RECEIPT_NOT_FOUND"})
+                    return
+                self._send_json(HTTPStatus.OK, {"order_id": order_id, "destination": destination})
+                return
+
+            receipt = orch.get_degraded_receipt(order_id=order_id)
+            if receipt is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Receipt for order {order_id!r} not found", "code": "RECEIPT_NOT_FOUND"})
+                return
+            self._send_json(HTTPStatus.OK, receipt)
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown GET path: {path}"})
@@ -261,6 +307,56 @@ class RinkHttpHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, res)
                 return
 
+            if path == "/api/v1/receipts/issue":
+                order_id = body.get("order_id") or body.get("order_no") or body.get("request_id")
+                policy = body.get("policy") or body.get("policy_payload")
+                reason = str(body.get("reason") or "primary_ledger_unavailable")
+                if isinstance(body.get("slate"), list):
+                    receipt = orch.record_degraded_receipt(
+                        str(order_id) if order_id is not None else None,  # type: ignore[arg-type]
+                        body["slate"],
+                        request=body.get("request") if isinstance(body.get("request"), dict) else None,
+                        sheets=body.get("sheets") if isinstance(body.get("sheets"), list) else None,
+                        policy=policy,
+                        reason=reason,
+                        primary_error=body.get("primary_error") or body.get("error"),
+                    )
+                elif isinstance(body.get("request"), dict) and isinstance(body.get("sheets"), list):
+                    receipt = orch.issue_degraded_receipt(
+                        body["request"],
+                        body["sheets"],
+                        order_id=str(order_id) if order_id is not None else None,
+                        policy=policy,
+                        reason=reason,
+                        primary_error=body.get("primary_error") or body.get("error"),
+                    )
+                else:
+                    raise ReceiptError(
+                        "BAD_RECEIPT_PAYLOAD",
+                        "Body requires either 'slate' list or both 'request' object and 'sheets' list",
+                    )
+                self._send_json(HTTPStatus.OK, receipt)
+                return
+
+            if path == "/api/v1/receipts/reconcile":
+                result = orch.recover_degraded_receipts(
+                    policy=body.get("policy") if isinstance(body.get("policy"), dict) else None,
+                    sheets=body.get("sheets") if isinstance(body.get("sheets"), list) else None,
+                    order_id=(str(body["order_id"]) if body.get("order_id") else None),
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path.startswith("/api/v1/receipts/") and path.rstrip("/").endswith("/reconcile"):
+                order_id = unquote(path[len("/api/v1/receipts/"):-len("/reconcile")]).strip("/")
+                result = orch.recover_degraded_receipts(
+                    policy=body.get("policy") if isinstance(body.get("policy"), dict) else None,
+                    sheets=body.get("sheets") if isinstance(body.get("sheets"), list) else None,
+                    order_id=order_id,
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown POST path: {path}"})
 
         except PolicyVersionConflictError as exc:
@@ -278,6 +374,7 @@ class RinkHttpHandler(BaseHTTPRequestHandler):
             PolicyTargetMissingError,
             LedgerError,
             EvalSuiteError,
+            ReceiptError,
             KeyError,
             TypeError,
             ValueError,

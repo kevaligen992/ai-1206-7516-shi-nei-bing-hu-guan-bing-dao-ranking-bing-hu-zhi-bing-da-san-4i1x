@@ -7,6 +7,24 @@ from .contracts import (
     LedgerSummary,
 )
 from .service import CurlingRankLedger
+from .degraded_receipt import (
+    DegradedReceipt,
+    DegradedReceiptService,
+    DegradedReceiptStore,
+    FormalLedgerGateway,
+    IceRestrictionPolicy,
+    Receipt,
+    ReceiptError,
+    ReceiptReconciler,
+    ReceiptStagingStore,
+    ReceiptStatus,
+    ReconcileDecision,
+    ReconcileReport,
+    TempReceipt,
+    TempReceiptService,
+    TemporaryReceipt,
+    TemporaryReceiptService,
+)
 
 __all__ = [
     "AtomicExportReceipt",
@@ -14,4 +32,21 @@ __all__ = [
     "CurlingRankLedger",
     "LedgerError",
     "LedgerSummary",
+    # degraded-mode temporary receipts & recovery reconciliation
+    "DegradedReceiptService",
+    "DegradedReceipt",
+    "DegradedReceiptStore",
+    "TemporaryReceiptService",
+    "TempReceiptService",
+    "TemporaryReceipt",
+    "TempReceipt",
+    "Receipt",
+    "ReceiptReconciler",
+    "ReceiptStagingStore",
+    "FormalLedgerGateway",
+    "IceRestrictionPolicy",
+    "ReceiptStatus",
+    "ReceiptError",
+    "ReconcileDecision",
+    "ReconcileReport",
 ]

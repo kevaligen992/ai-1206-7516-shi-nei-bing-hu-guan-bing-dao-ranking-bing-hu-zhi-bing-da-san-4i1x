@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+import uuid
 
 from .curl_div_mixer import CurlCandidateItem, CurlDiversityMixer, DiversityMixConfig
 from .curling_rank_ledger import CurlingRankLedger
+from .degraded_receipt import DegradedReceiptService
 from .pebble_welford_norm import IceStatsSnapshot, PebbleWelfordNormalizer
 from .rink_eval_suite import RinkEvalSuite
 from .rink_policy_vault import RinkPolicyVault
@@ -63,6 +65,13 @@ class CurlingSheetOrchestrator:
         self.mixer = CurlDiversityMixer()
         self.reranker = ScrapeMaintenanceReranker()
         self.ledger = CurlingRankLedger(self.store)
+        # Durable local staging for receipts issued while the primary ledger is
+        # unavailable; its SQLite file sits next to the main state database.
+        if str(db_path) == ":memory:":
+            receipt_db: str | Path = ":memory:"
+        else:
+            receipt_db = Path(db_path).with_name("receipt_staging.sqlite")
+        self.receipt_service = DegradedReceiptService(db_path=receipt_db, ledger=self.ledger)
         self.vault = RinkPolicyVault(
             store=self.store,
             seed_policy=seed_policy,
@@ -315,6 +324,175 @@ class CurlingSheetOrchestrator:
             "processed_requests": request_reports,
             "rejected_requests": rejected_requests,
             "ledger_verification": self.ledger.verify_chain().to_dict(),
+        }
+
+    # ------------------------------------------------------------------
+    # Degraded-mode recommendation receipts + recovery reconciliation
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _condition_index(raw_sheets: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+        index: dict[str, dict[str, Any]] = {}
+        for raw in raw_sheets or []:
+            if isinstance(raw, dict) and raw.get("sheet_id") is not None:
+                index[str(raw["sheet_id"])] = raw
+        return index
+
+    def _enrich_slate_conditions(
+        self,
+        slate: list[dict[str, Any]],
+        raw_sheets: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        """Attach ice telemetry snapshot fields to slate lanes for later policy gating."""
+        conditions = self._condition_index(raw_sheets)
+        enriched: list[dict[str, Any]] = []
+        for item in slate:
+            row = dict(item)
+            source = conditions.get(str(item.get("sheet_id")), {})
+            for key in (
+                "ice_surface_c",
+                "humidity_pct",
+                "hog_to_hog_sec",
+                "curl_feet",
+                "frost_index",
+                "pebble_age_min",
+            ):
+                if key in source and key not in row:
+                    row[key] = source[key]
+            enriched.append(row)
+        return enriched
+
+    def issue_degraded_receipt(
+        self,
+        raw_request: dict[str, Any] | None = None,
+        raw_sheets: list[dict[str, Any]] | None = None,
+        *,
+        order_id: str | None = None,
+        slate: list[dict[str, Any]] | None = None,
+        request: dict[str, Any] | None = None,
+        policy: Any = None,
+        reason: str = "primary_ledger_unavailable",
+        primary_error: str | None = None,
+    ) -> dict[str, Any]:
+        """Issue a traceable temporary receipt without appending to the primary ledger.
+
+        When ``slate`` is not supplied the full ranking pipeline runs with
+        ``persist_ledger=False``; its ordered slate (enriched with ice conditions)
+        is staged as the captain-facing recommendation.
+        """
+        if slate is None:
+            seed = self._load_json(self.seed_path)
+            if raw_request is None:
+                raw_request = seed["default_request"]
+            if raw_sheets is None:
+                raw_sheets = seed["sheets"]
+            ranking = self.rank_sheets(raw_request, raw_sheets, persist_ledger=False)
+            slate = self._enrich_slate_conditions(ranking["slate"], raw_sheets)
+            request_payload: dict[str, Any] = ranking["request"]
+            order_id = order_id or str(ranking["request"]["request_id"])
+            if policy is None:
+                policy = self.vault.get_active_policy()
+        else:
+            request_payload = request if request is not None else (raw_request or {})
+
+        receipt = self.receipt_service.issue_receipt(
+            order_id=order_id,
+            slate=slate,
+            request=request_payload,
+            sheets=raw_sheets,
+            policy=policy,
+            reason=reason,
+            primary_error=primary_error,
+        )
+        return receipt.to_dict()
+
+    def record_degraded_receipt(
+        self,
+        order_id: str,
+        slate: list[dict[str, Any]],
+        *,
+        request: dict[str, Any] | None = None,
+        sheets: list[dict[str, Any]] | None = None,
+        policy: Any = None,
+        reason: str = "primary_ledger_unavailable",
+        primary_error: str | None = None,
+    ) -> dict[str, Any]:
+        """Directly stage an already-computed ordered slate as a temporary receipt."""
+        receipt = self.receipt_service.issue_receipt(
+            order_id=order_id,
+            slate=slate,
+            request=request or {},
+            sheets=sheets,
+            policy=policy,
+            reason=reason,
+            primary_error=primary_error,
+        )
+        return receipt.to_dict()
+
+    def get_degraded_receipt(
+        self,
+        order_id: str | None = None,
+        receipt_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        receipt = self.receipt_service.get_receipt(order_id=order_id, receipt_id=receipt_id)
+        return receipt.to_dict() if receipt is not None else None
+
+    def list_degraded_receipts(self, status: str | None = None) -> list[dict[str, Any]]:
+        return [receipt.to_dict() for receipt in self.receipt_service.list_receipts(status=status)]
+
+    def get_degraded_receipt_destination(self, order_id: str) -> dict[str, Any] | None:
+        return self.receipt_service.get_destination(order_id)
+
+    def recover_degraded_receipts(
+        self,
+        policy: Any = None,
+        sheets: list[dict[str, Any]] | None = None,
+        order_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile staged receipts against the active (possibly new) policy and ledger."""
+        active_policy = policy if policy is not None else self.vault.get_active_policy()
+        if order_id is not None:
+            decision = self.receipt_service.reconcile_order(
+                order_id, policy=active_policy, sheets=sheets
+            )
+            return decision.to_dict()
+        report = self.receipt_service.reconcile_all(policy=active_policy, sheets=sheets)
+        return report.to_dict()
+
+    def run_receipt_recovery_demo(self) -> dict[str, Any]:
+        """End-to-end demo: degraded issue -> policy version change -> recovery reconcile."""
+        seed = self._load_json(self.seed_path)
+        req = dict(seed["default_request"])
+        sheets = list(seed["sheets"])
+        demo_order_id = f"demo-receipt-{uuid.uuid4().hex[:8]}"
+        issued = self.issue_degraded_receipt(
+            req,
+            sheets,
+            order_id=demo_order_id,
+            reason="demo_primary_ledger_outage",
+            primary_error="sqlite3.OperationalError: simulated primary ledger I/O failure",
+        )
+
+        active = self.vault.get_active_policy()
+        assert active is not None
+        tightened_payload = dict(active.payload)
+        tightened_payload["ice_restrictions"] = {
+            "max_frost_index": 0.15,
+            "max_humidity_pct": 47.0,
+        }
+        published = self.vault.publish_policy(
+            expected_version=active.version,
+            new_payload=tightened_payload,
+            note="receipt_recovery_new_ice_limits",
+        )
+        report = self.recover_degraded_receipts(policy=published.active_snapshot, sheets=sheets)
+        requery = self.get_degraded_receipt(order_id=demo_order_id)
+        return {
+            "scenario": "degraded_receipt_recovery",
+            "issued_receipt": issued,
+            "published_policy": published.active_snapshot.to_dict(),
+            "reconcile_report": report,
+            "receipt_after_recovery": requery,
+            "destination": requery["destination"] if requery else None,
         }
 
     def evaluate_benchmark(self, eval_payload: dict[str, Any] | None = None) -> dict[str, Any]:

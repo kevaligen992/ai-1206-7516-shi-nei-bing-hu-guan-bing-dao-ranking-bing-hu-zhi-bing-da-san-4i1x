@@ -15,6 +15,7 @@
 | `scrape_maint_rerank` | UTC 半开修冰窗剔除、窗重叠检出与新点冰保鲜重排 | `POST /api/v1/rerank` / `CLI rerank` | `src/curling_sheet_rank/scrape_maint_rerank/service.py` | `tests/test_scrape_maint_rerank.py` |
 | `rink_policy_vault` | WAL `BEGIN IMMEDIATE` 乐观锁发版/回滚与缓存失效广播 | `POST /api/v1/policy/publish` / `CLI policy` | `src/curling_sheet_rank/rink_policy_vault/service.py` | `tests/test_rink_policy_vault.py` |
 | `curling_rank_ledger` | SHA-256 哈希链排单台账、完整性核验与原子导出 | `GET /api/v1/ledger/entries` / `POST /api/v1/ledger/export` | `src/curling_sheet_rank/curling_rank_ledger/service.py` | `tests/test_curling_rank_ledger.py` |
+| `degraded_receipt` | 主账故障期可追查临时回执、重启持久化、单号幂等重试与换版冰况限制恢复对账（保序过滤/冲突让位/去向留痕） | `POST /api/v1/receipts/issue` / `GET /api/v1/receipts/<order_id>` / `POST /api/v1/receipts/reconcile` / `CLI receipts` | `src/curling_sheet_rank/degraded_receipt/service.py` | `tests/test_degraded_receipt_flow.py` |
 | `rink_eval_suite` | 离线 `NDCG@k`、`MRR`、`Recall@k`、`ILD` 与安全空集统计 | `POST /api/v1/eval/metrics` / `CLI eval` | `src/curling_sheet_rank/rink_eval_suite/service.py` | `tests/test_rink_eval_suite.py` |
 
 ## 3. 关键边界条件与防错设计
@@ -28,11 +29,16 @@
 | 传感器故障或结霜极值高分误放行 | 未校准分数对分布外冰道给出虚高概率 | 温度缩放校准结合 Helmholtz 自由能与 Z-范数双门限拦截 | `src/curling_sheet_rank/sheet_safety_ranker/service.py` | `tests/test_sheet_safety_ranker.py` |
 | 补齐批推理与单条推理结果漂移 | `valid=False` 填充槽位噪声污染统计量或 Softmax 分母 | 推理锁定基线统计并在评分前剥离无效槽位，保证批不变性 | `src/curling_sheet_rank/sheet_safety_ranker/service.py` | `tests/test_sheet_safety_ranker.py` |
 | 策略更新或回滚后旧缓存未清理 | 评分、修冰重排或台账摘要仍返回旧策略结果 | 发版/回滚刷新 `config_hash` 并同步清空三处下游模块缓存 | `src/curling_sheet_rank/rink_policy_vault/service.py` | `tests/test_rink_policy_vault.py` |
+| 主账故障期间无回执、降级记录随进程丢失 | 队长在主账不可用时拿不到可追查推荐，重启后无法对账 | 临时回执写入独立 SQLite WAL 暂存库（`order_id UNIQUE` + 回执 SHA-256 哈希 + 审计事件表），新进程同路径即可按单号查询 | `src/curling_sheet_rank/degraded_receipt/store.py` | `tests/test_degraded_receipt_flow.py` |
+| 同排单重试产生多条临时记录 | 网络重试或队长重复提交导致重复回执与重复转正 | 以业务单号为幂等键：已存在即返回原回执；并发插入靠 UNIQUE 约束 + 冲突回读，重试路径不写新行/事件 | `src/curling_sheet_rank/degraded_receipt/service.py` | `tests/test_degraded_receipt_flow.py` |
+| 恢复时策略已换版、新冰况限制否决旧排序 | 照搬暂存排序会放行违限冰道；完全重排又违背队长已按暂存选道 | 对账先查主账已有正式单；否则按新策略 `IceRestrictionPolicy` 对暂存排序做保序门控：全过 `CONVERTED`，部分违限剔除并保留相对次序后 `CONVERTED_ADJUSTED`，无幸存 `REJECTED` | `src/curling_sheet_rank/degraded_receipt/contracts.py` | `tests/test_degraded_receipt_flow.py` |
+| 并发恢复撞同一单号的不同正式排序 | 重复转正或覆盖已生效的正式排序 | `UPDATE ... WHERE status IN (CLAIMABLE)` 原子 CAS 认领；先查主账，已存在不同排序则正式结果原样保留，临时回执置 `SUPERSEDED` 并写 `formal_seq/entry_hash` 去向；同序则 `FORMAL_MATCH` 引用 | `src/curling_sheet_rank/degraded_receipt/service.py` | `tests/test_degraded_receipt_flow.py` |
 
 ## 4. 核心一致性与工程不变式
-- **模块无环与单向依赖**：8 个业务子包仅通过公开契约与 `service` 门面被编排层或策略库调用，子包之间不存在双向依赖或内部私有文件穿透。
-- **配额守恒与哈希链连续**：任意合法输入下分配总名额严格等于 `min(target_slots, 可用候选数)`；审计台账每条记录满足 `prev_hash[n] == entry_hash[n-1]`。
+- **模块无环与单向依赖**：8 个既有业务子包 + `degraded_receipt` 降级回执子包仅通过公开契约与 `service` 门面被编排层或策略库调用，子包之间不存在双向依赖或内部私有文件穿透；`degraded_receipt` 仅依赖标准库与共享的 `rink_wal_store` 时间戳工具，主账通过鸭子类型网关接入。
+- **配额守恒与哈希链连续**：任意合法输入下分配总名额严格等于 `min(target_slots, 可用候选数)`；审计台账每条记录满足 `prev_hash[n] == entry_hash[n-1]`；每次转正都向该哈希链追加一条正式记录。
 - **原子落盘与确定性重放**：台账导出使用同目录临时文件 `os.fsync` 后 `os.replace` 替换目标路径；相同策略版本与输入产生完全一致的排序单。
+- **回执幂等与去向闭合**：同一 `order_id` 在暂存库中至多一条回执；重试返回原回执；任一终态（`CONVERTED` / `CONVERTED_ADJUSTED` / `SUPERSEDED` / `REJECTED`）都可按单号查询到 `destination`，且并发恢复下每个单号至多产生一条新的正式台账记录。
 
 ## 5. 当前范围与运行边界
 - 纯 Python 3.11 标准库后端实现，零第三方运行时依赖，不提供图形前端页面。
